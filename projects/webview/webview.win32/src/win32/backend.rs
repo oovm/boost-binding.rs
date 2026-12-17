@@ -295,8 +295,26 @@ impl WebViewBackend for Win32Backend {
         unsafe {
             let _ = DestroyWindow(self.state.hwnd);
         }
-        // Pump once so WM_DESTROY runs.
-        let _ = self.pump();
+        // WM_DESTROY 已把窗口标记为不再存活；这里直接抽干线程消息，让
+        // WebView2 关闭 controller 后投递的清理消息与 COM 回调跑完，随后同进程
+        // 再次开窗才不会在 create_controller 阶段超时。
+        unsafe {
+            let mut msg = MSG::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            while std::time::Instant::now() < deadline {
+                let mut dispatched = false;
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    dispatched = true;
+                }
+                if !dispatched {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+        self.state.drain_outbox();
+        self.quit = true;
         Ok(())
     }
 

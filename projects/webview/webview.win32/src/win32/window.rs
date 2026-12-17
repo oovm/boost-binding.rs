@@ -176,6 +176,12 @@ pub(crate) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPAR
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // 显式关闭 WebView2 controller：仅释放 COM 引用不会立刻结束
+                // 浏览器进程，同进程紧接着再开窗会卡在 create_controller。
+                if let Some(controller) = state.controller.take() {
+                    let _ = controller.Close();
+                }
+                state.webview.take();
                 state.alive = false;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
