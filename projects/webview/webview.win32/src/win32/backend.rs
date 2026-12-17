@@ -338,6 +338,10 @@ impl WebViewBackend for Win32Backend {
         self.state.post_binary(bytes)
     }
 
+    fn post_binary_with_metadata(&self, bytes: &[u8], metadata: &str) -> Result<()> {
+        self.state.post_binary_with_metadata(bytes, metadata)
+    }
+
     fn post_resource(&self, descriptor: &ResourceDescriptor, bytes: &[u8]) -> Result<()> {
         self.state.post_resource(descriptor, bytes)
     }

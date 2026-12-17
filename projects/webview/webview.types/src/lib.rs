@@ -251,6 +251,18 @@ pub fn binary_additional_data(length: u64) -> String {
     serde_json::json!({ "type": "binary", "length": length }).to_string()
 }
 
+/// 宿主向页面投递带元数据的二进制消息时的附加数据 JSON 形状。
+///
+/// `{"type":"binary","length":N,"metadata":<调用方 JSON>}`；元数据与字节在同一次
+/// 事件里原子到达，页面据此把图像关联到会话、修订与请求。元数据不是合法 JSON
+/// 时返回结构化宿主失败，不投递半份消息。
+pub fn binary_additional_data_with_metadata(length: u64, metadata: &str) -> crate::Result<String> {
+    let metadata: serde_json::Value = serde_json::from_str(metadata).map_err(|error| {
+        WebViewError::host("invalid_metadata", "post_binary", format!("二进制消息元数据不是合法 JSON: {error}"))
+    })?;
+    Ok(serde_json::json!({ "type": "binary", "length": length, "metadata": metadata }).to_string())
+}
+
 /// 宿主向页面投递共享资源时的附加数据 JSON 形状。
 ///
 /// `{"type":"resource","id":..,"kind":..,"length":..,"access":"read-only"|"read-write",
@@ -622,6 +634,14 @@ pub trait WebViewBackend: Sized {
         Err(WebViewError::unsupported(Capability::BinaryMessages, Self::PLATFORM))
     }
 
+    /// 向页面投递一条带 JSON 元数据的二进制消息。
+    ///
+    /// 元数据放进附加数据的 `metadata` 字段，与字节在同一事件里到达；默认实现
+    /// 返回结构化 [`Capability::BinaryMessages`] 失败。
+    fn post_binary_with_metadata(&self, _bytes: &[u8], _metadata: &str) -> Result<()> {
+        Err(WebViewError::unsupported(Capability::BinaryMessages, Self::PLATFORM))
+    }
+
     /// 投递一份共享二进制资源；资源保持有效直到 [`Self::release_resource`] 或窗口关闭。
     ///
     /// 默认实现返回结构化 [`Capability::SharedBuffer`] 失败。
@@ -723,6 +743,11 @@ impl<B: WebViewBackend> WebViewHost<B> {
     /// 向页面投递一条二进制消息；平台不支持时返回结构化 [`Capability::BinaryMessages`]。
     pub fn post_binary(&self, bytes: &[u8]) -> Result<()> {
         self.backend.post_binary(bytes)
+    }
+
+    /// 向页面投递一条带 JSON 元数据的二进制消息，元数据与字节原子到达。
+    pub fn post_binary_with_metadata(&self, bytes: &[u8], metadata: &str) -> Result<()> {
+        self.backend.post_binary_with_metadata(bytes, metadata)
     }
 
     /// 投递一份共享二进制资源，返回带当前会话代次的描述。

@@ -9,8 +9,8 @@ use std::{
 
 use webview_types::{
     Capability, IpcHandler, IpcOutcome, IpcPayload, IpcSink, OpenOptions, Platform, ResourceAccess, ResourceDescriptor, ResourceRegistry,
-    Result, WebViewBackend, WebViewError, WebViewHost, automation_codes, binary_additional_data, page_receive_script,
-    resource_additional_data,
+    Result, WebViewBackend, WebViewError, WebViewHost, automation_codes, binary_additional_data,
+    binary_additional_data_with_metadata, page_receive_script, resource_additional_data,
 };
 
 struct NoopHandler;
@@ -232,6 +232,8 @@ fn binary_defaults_report_structured_unsupported() {
     let error = host.post_binary(b"frame").expect_err("binary must be unsupported");
     assert_eq!(error.capability(), Some(Capability::BinaryMessages));
     assert_eq!(error.platform(), Some(Platform::Linux));
+    let error = host.post_binary_with_metadata(b"frame", "{\"id\":1}").expect_err("metadata binary must be unsupported");
+    assert_eq!(error.capability(), Some(Capability::BinaryMessages));
 
     let error = host.post_resource(1, "image/png", ResourceAccess::ReadOnly, b"png").expect_err("shared buffer must be unsupported");
     assert_eq!(error.capability(), Some(Capability::SharedBuffer));
@@ -342,6 +344,16 @@ fn ipc_sink_delivers_text_and_binary_payloads() {
 fn additional_data_wire_shapes_are_stable() {
     let binary: serde_json::Value = serde_json::from_str(&binary_additional_data(5)).expect("binary json");
     assert_eq!(binary, serde_json::json!({ "type": "binary", "length": 5 }));
+
+    let with_metadata: serde_json::Value =
+        serde_json::from_str(&binary_additional_data_with_metadata(5, "{\"id\":4,\"revision\":2}").expect("metadata json"))
+            .expect("binary metadata json");
+    assert_eq!(
+        with_metadata,
+        serde_json::json!({ "type": "binary", "length": 5, "metadata": { "id": 4, "revision": 2 } })
+    );
+    let invalid = binary_additional_data_with_metadata(5, "not-json").expect_err("invalid metadata");
+    assert_eq!(invalid.code(), Some("invalid_metadata"));
 
     let descriptor =
         ResourceDescriptor { id: 9, kind: "image/png".into(), length: 120, access: ResourceAccess::ReadWrite, generation: 3 };

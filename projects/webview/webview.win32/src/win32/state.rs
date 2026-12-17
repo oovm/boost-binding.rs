@@ -14,7 +14,7 @@ use std::{
 
 use webview_types::{
     AutomationError, AutomationId, CaptureOutcome, OpenOptions, ResourceAccess, ResourceDescriptor, Result, ScriptOutcome, WebViewError,
-    automation_codes, binary_additional_data, resource_additional_data,
+    automation_codes, binary_additional_data, binary_additional_data_with_metadata, resource_additional_data,
 };
 use webview2_com::{
     CapturePreviewCompletedHandler, ExecuteScriptCompletedHandler,
@@ -298,6 +298,12 @@ impl DesktopState {
     /// 向页面投递一条二进制消息；页面监听 `sharedbufferreceived` 并按附加数据读取。
     pub(crate) fn post_binary(&self, bytes: &[u8]) -> Result<()> {
         let additional = binary_additional_data(bytes.len() as u64);
+        self.send_shared_buffer(bytes, ResourceAccess::ReadOnly, &additional, None, "post_binary")
+    }
+
+    /// 向页面投递一条带 JSON 元数据的二进制消息；元数据与字节同事件到达。
+    pub(crate) fn post_binary_with_metadata(&self, bytes: &[u8], metadata: &str) -> Result<()> {
+        let additional = binary_additional_data_with_metadata(bytes.len() as u64, metadata)?;
         self.send_shared_buffer(bytes, ResourceAccess::ReadOnly, &additional, None, "post_binary")
     }
 
