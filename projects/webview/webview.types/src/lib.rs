@@ -246,7 +246,8 @@ pub struct ResourceDescriptor {
 /// 宿主向页面投递二进制消息时的附加数据 JSON 形状。
 ///
 /// WebView2 经 `sharedbufferreceived` 事件的 `additionalData` 原样带给页面：
-/// `{"type":"binary","length":N}`。
+/// `{"type":"binary","length":N}`。页面用 `event.getBuffer()` 取得 `ArrayBuffer`，
+/// 用毕调用 `chrome.webview.releaseBuffer(buffer)` 归还脚本侧引用。
 pub fn binary_additional_data(length: u64) -> String {
     serde_json::json!({ "type": "binary", "length": length }).to_string()
 }

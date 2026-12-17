@@ -288,7 +288,8 @@ impl DesktopState {
                 resources.insert(id, HeldResource { buffer, length: bytes.len() as u64 });
             }
             None => {
-                // 一次消息的宿主引用到此结束；运行时与脚本的引用继续有效直到脚本释放。
+                // 一次性二进制消息：投递后宿主关闭自己的句柄，运行时与脚本引用继续
+                // 有效直到脚本读取并释放。
                 let _ = unsafe { buffer.Close() };
             }
         }
