@@ -176,6 +176,8 @@ pub(crate) unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPAR
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // 先回收全部共享缓冲区，再关 controller；页面侧引用随 webview 销毁失效。
+                state.release_all_resources();
                 // 显式关闭 WebView2 controller：仅释放 COM 引用不会立刻结束
                 // 浏览器进程，同进程紧接着再开窗会卡在 create_controller。
                 if let Some(controller) = state.controller.take() {

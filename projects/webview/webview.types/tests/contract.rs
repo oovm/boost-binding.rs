@@ -2,9 +2,15 @@
 //! 错误形状（capability / platform / code / stage / hresult / attempted）与
 //! 回投脚本转义。
 
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
+
 use webview_types::{
-    Capability, IpcHandler, IpcOutcome, IpcSink, OpenOptions, Platform, Result, WebViewBackend, WebViewError, WebViewHost, automation_codes,
-    page_receive_script,
+    Capability, IpcHandler, IpcOutcome, IpcPayload, IpcSink, OpenOptions, Platform, ResourceAccess, ResourceDescriptor, ResourceRegistry,
+    Result, WebViewBackend, WebViewError, WebViewHost, automation_codes, binary_additional_data, page_receive_script,
+    resource_additional_data,
 };
 
 struct NoopHandler;
@@ -127,6 +133,230 @@ fn unsupported_error_carries_capability_and_platform() {
     let runtime = WebViewError::Message("boom".into());
     assert_eq!(runtime.capability(), None);
     assert_eq!(runtime.platform(), None);
+}
+
+/// 记录型测试后端：真实保存资源字节、记录投递与释放，用于验证宿主登记表与生命
+/// 周期语义，不依赖平台窗口系统。
+#[derive(Default)]
+struct RecordingState {
+    resources: Vec<ResourceDescriptor>,
+    payloads: Vec<Vec<u8>>,
+    buffers: Vec<(u64, Vec<u8>)>,
+    released: Vec<u64>,
+    fail_next_post: bool,
+}
+
+thread_local! {
+    static RECORDING: RefCell<Option<Arc<Mutex<RecordingState>>>> = const { RefCell::new(None) };
+}
+
+struct RecordingBackend {
+    state: Arc<Mutex<RecordingState>>,
+    alive: bool,
+}
+
+impl WebViewBackend for RecordingBackend {
+    const NAME: &'static str = "recording";
+    const PLATFORM: Platform = Platform::Linux;
+
+    fn open(_options: OpenOptions, _handler: Box<dyn IpcHandler>) -> Result<Self> {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        RECORDING.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+        Ok(Self { state, alive: true })
+    }
+
+    fn pump(&mut self) -> bool {
+        self.alive
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.alive = false;
+        Ok(())
+    }
+
+    fn post_message(&self, json: &str) -> Result<()> {
+        self.state.lock().expect("recording lock").payloads.push(json.as_bytes().to_vec());
+        Ok(())
+    }
+
+    fn post_binary(&self, bytes: &[u8]) -> Result<()> {
+        self.state.lock().expect("recording lock").payloads.push(bytes.to_vec());
+        Ok(())
+    }
+
+    fn post_resource(&self, descriptor: &ResourceDescriptor, bytes: &[u8]) -> Result<()> {
+        let mut state = self.state.lock().expect("recording lock");
+        if state.fail_next_post {
+            state.fail_next_post = false;
+            return Err(WebViewError::host("post_failed", "post_resource", "模拟后端投递失败"));
+        }
+        state.resources.push(descriptor.clone());
+        state.buffers.push((descriptor.id, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn read_resource(&self, id: u64) -> Result<Vec<u8>> {
+        let state = self.state.lock().expect("recording lock");
+        state
+            .buffers
+            .iter()
+            .find(|(entry, _)| *entry == id)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or_else(|| WebViewError::host("resource_not_found", "read_resource", "missing"))
+    }
+
+    fn release_resource(&self, id: u64) -> Result<()> {
+        let mut state = self.state.lock().expect("recording lock");
+        state.released.push(id);
+        state.buffers.retain(|(entry, _)| *entry != id);
+        Ok(())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    fn focus(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn recording_state() -> Arc<Mutex<RecordingState>> {
+    RECORDING.with(|slot| slot.borrow().clone().expect("recording backend opened"))
+}
+
+#[test]
+fn binary_defaults_report_structured_unsupported() {
+    let mut host = WebViewHost::<DefaultBackend>::open(OpenOptions::from_url("https://example.com", "App"), Box::new(NoopHandler))
+        .expect("open test backend");
+    let error = host.post_binary(b"frame").expect_err("binary must be unsupported");
+    assert_eq!(error.capability(), Some(Capability::BinaryMessages));
+    assert_eq!(error.platform(), Some(Platform::Linux));
+
+    let error = host.post_resource(1, "image/png", ResourceAccess::ReadOnly, b"png").expect_err("shared buffer must be unsupported");
+    assert_eq!(error.capability(), Some(Capability::SharedBuffer));
+    assert_eq!(error.platform(), Some(Platform::Linux));
+    // 失败投递回滚登记，不留下失效编号。
+    assert!(host.resource(1).is_none());
+
+    let backend = <DefaultBackend as WebViewBackend>::open(OpenOptions::from_url("https://example.com", "App"), Box::new(NoopHandler))
+        .expect("open test backend");
+    let descriptor =
+        ResourceDescriptor { id: 1, kind: "image/png".into(), length: 3, access: ResourceAccess::ReadOnly, generation: 1 };
+    assert_eq!(backend.post_resource(&descriptor, b"png").unwrap_err().capability(), Some(Capability::SharedBuffer));
+    assert_eq!(backend.read_resource(1).unwrap_err().capability(), Some(Capability::SharedBuffer));
+    assert_eq!(backend.release_resource(1).unwrap_err().capability(), Some(Capability::SharedBuffer));
+}
+
+#[test]
+fn resource_lifecycle_is_registered_validated_and_reclaimed() {
+    let mut host = WebViewHost::<RecordingBackend>::open(OpenOptions::from_url("https://example.com", "App"), Box::new(NoopHandler))
+        .expect("open recording backend");
+    let descriptor = host.post_resource(7, "mesh/positions", ResourceAccess::ReadOnly, b"abc").expect("post resource");
+    assert_eq!(
+        descriptor,
+        ResourceDescriptor {
+            id: 7,
+            kind: "mesh/positions".into(),
+            length: 3,
+            access: ResourceAccess::ReadOnly,
+            generation: 1,
+        }
+    );
+    assert_eq!(host.resource_generation(), 1);
+    assert_eq!(host.resource(7), Some(&descriptor));
+
+    let error = host.post_resource(7, "mesh/positions", ResourceAccess::ReadOnly, b"xyz").expect_err("duplicate id");
+    assert_eq!(error.code(), Some("resource_already_live"));
+
+    assert_eq!(host.read_resource(7).expect("read resource"), b"abc");
+    let state = recording_state();
+    state.lock().expect("recording lock").buffers[0].1 = b"xyz".to_vec();
+    assert_eq!(host.read_resource(7).expect("read written resource"), b"xyz");
+    assert_eq!(host.read_resource(99).unwrap_err().code(), Some("resource_not_found"));
+
+    host.release_resource(7).expect("release resource");
+    assert_eq!(host.read_resource(7).unwrap_err().code(), Some("resource_not_found"));
+    assert_eq!(host.release_resource(7).unwrap_err().code(), Some("resource_not_found"));
+    assert_eq!(state.lock().expect("recording lock").released, vec![7]);
+
+    let second = host.post_resource(7, "image/png", ResourceAccess::ReadWrite, b"12").expect("repost resource");
+    assert_eq!(second.generation, 1);
+    let third = host.post_resource(8, "mesh/indices", ResourceAccess::ReadOnly, b"456").expect("post second resource");
+    assert_eq!(third.generation, 1);
+    assert_eq!(host.invalidate_resources(), vec![7, 8]);
+    assert_eq!(host.resource_generation(), 2);
+    assert!(host.resource(7).is_none());
+    assert!(host.resource(8).is_none());
+    assert_eq!(state.lock().expect("recording lock").released, vec![7, 7, 8]);
+
+    let next = host.post_resource(7, "image/png", ResourceAccess::ReadOnly, b"9").expect("post next generation");
+    assert_eq!(next.generation, 2);
+}
+
+#[test]
+fn failed_resource_post_rolls_back_registration() {
+    let mut host = WebViewHost::<RecordingBackend>::open(OpenOptions::from_url("https://example.com", "App"), Box::new(NoopHandler))
+        .expect("open recording backend");
+    let state = recording_state();
+    state.lock().expect("recording lock").fail_next_post = true;
+    let error = host.post_resource(3, "audio/wav", ResourceAccess::ReadOnly, b"riff").expect_err("backend failure");
+    assert_eq!(error.code(), Some("post_failed"));
+    assert!(host.resource(3).is_none());
+    let retried = host.post_resource(3, "audio/wav", ResourceAccess::ReadOnly, b"riff").expect("retry after rollback");
+    assert_eq!(retried.id, 3);
+    assert_eq!(host.read_resource(3).expect("read resource"), b"riff");
+}
+
+#[test]
+fn resource_registry_rejects_length_mismatch_without_registering() {
+    let mut registry = ResourceRegistry::new();
+    let descriptor = ResourceDescriptor { id: 1, kind: "k".into(), length: 9, access: ResourceAccess::ReadOnly, generation: 1 };
+    let error = registry.register(descriptor, 3).expect_err("length mismatch");
+    assert_eq!(error.code(), Some("resource_length_mismatch"));
+    assert!(registry.is_empty());
+    assert_eq!(registry.len(), 0);
+}
+
+#[test]
+fn ipc_sink_delivers_text_and_binary_payloads() {
+    let delivered = Arc::new(Mutex::new(Vec::<IpcPayload>::new()));
+    let sink = IpcSink::new({
+        let delivered = delivered.clone();
+        move |payload| {
+            delivered.lock().expect("delivered lock").push(payload);
+            Ok(())
+        }
+    });
+    sink.post("{\"type\":\"ping\"}").expect("post text");
+    sink.post_binary(vec![0, 1, 255]).expect("post binary");
+    assert_eq!(
+        delivered.lock().expect("delivered lock").as_slice(),
+        &[IpcPayload::Text("{\"type\":\"ping\"}".into()), IpcPayload::Binary(vec![0, 1, 255])]
+    );
+    let mut handler = NoopHandler;
+    assert!(matches!(handler.on_ipc_binary(b"raw", &sink), IpcOutcome::Ignored));
+}
+
+#[test]
+fn additional_data_wire_shapes_are_stable() {
+    let binary: serde_json::Value = serde_json::from_str(&binary_additional_data(5)).expect("binary json");
+    assert_eq!(binary, serde_json::json!({ "type": "binary", "length": 5 }));
+
+    let descriptor =
+        ResourceDescriptor { id: 9, kind: "image/png".into(), length: 120, access: ResourceAccess::ReadWrite, generation: 3 };
+    let resource: serde_json::Value = serde_json::from_str(&resource_additional_data(&descriptor)).expect("resource json");
+    assert_eq!(
+        resource,
+        serde_json::json!({
+            "type": "resource",
+            "id": 9,
+            "kind": "image/png",
+            "length": 120,
+            "access": "read-write",
+            "generation": 3,
+        })
+    );
 }
 
 #[test]

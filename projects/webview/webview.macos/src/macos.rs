@@ -15,7 +15,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration};
 use webview_types::{
-    Capability, IpcHandler, IpcOutcome, IpcSink, MESSAGE_HANDLER_NAME, OpenOptions, Platform, Result, WebViewBackend, WebViewError,
+    Capability, IpcHandler, IpcOutcome, IpcPayload, IpcSink, MESSAGE_HANDLER_NAME, OpenOptions, Platform, Result, WebViewBackend, WebViewError,
     page_receive_script,
 };
 
@@ -158,7 +158,12 @@ impl WebViewBackend for MacosBackend {
         // 出站动作经 outbox 回到主线程，由 `pump()` 排空投递。
         let sink = {
             let tx = outbox_tx.clone();
-            IpcSink::new(move |json| tx.send(Outbound::Post(json)).map_err(|_| WebViewError::Message("macOS WebView 窗口已关闭".into())))
+            IpcSink::new(move |payload| match payload {
+                IpcPayload::Text(text) => tx
+                    .send(Outbound::Post(text))
+                    .map_err(|_| WebViewError::Message("macOS WebView 窗口已关闭".into())),
+                IpcPayload::Binary(_) => Err(WebViewError::unsupported(Capability::BinaryMessages, Platform::Macos)),
+            })
         };
         let push_close = {
             let tx = outbox_tx;
@@ -172,6 +177,9 @@ impl WebViewBackend for MacosBackend {
                     match handler.on_ipc(&message, &sink) {
                         IpcOutcome::ReplyToPage(json) => {
                             let _ = sink.post(&json);
+                        }
+                        IpcOutcome::ReplyBinaryToPage(bytes) => {
+                            let _ = sink.post_binary(bytes);
                         }
                         IpcOutcome::CloseWindow => {
                             let _ = push_close();

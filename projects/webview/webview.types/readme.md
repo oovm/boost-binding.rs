@@ -1,7 +1,9 @@
 # `webview-types`
 
-WebView 宿主契约：平台无关的 `OpenOptions` / `IpcOutcome` / `IpcHandler` / `WebViewError`，
-后端 trait `WebViewBackend`，以及泛型宿主 `WebViewHost<B>`。
+WebView 宿主契约：平台无关的 `OpenOptions` / `IpcPayload` / `IpcOutcome` / `IpcHandler` / `WebViewError`，
+二进制资源描述 `ResourceDescriptor` 与登记表 `ResourceRegistry`，后端 trait `WebViewBackend`，
+以及泛型宿主 `WebViewHost<B>`。文本消息之外的二进制载荷与共享资源按后端能力投递，
+缺少能力时返回结构化 `Unsupported`。
 
 平台实现：
 

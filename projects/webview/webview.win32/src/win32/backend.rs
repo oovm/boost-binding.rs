@@ -1,6 +1,7 @@
 //! `Win32Backend`：窗口创建、COM 初始化、消息泵与 `WebViewBackend` trait 实现。
 
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{
         Mutex,
@@ -11,9 +12,10 @@ use std::{
 };
 
 use webview_types::{
-    AutomationId, CaptureOutcome, DragRect, IpcHandler, IpcOutcome, IpcSink, OpenOptions, Platform, Result, ScriptOutcome, WebViewBackend,
-    WebViewError,
+    AutomationId, CaptureOutcome, DragRect, IpcHandler, IpcOutcome, IpcPayload, IpcSink, OpenOptions, Platform, ResourceDescriptor, Result,
+    ScriptOutcome, WebViewBackend, WebViewError,
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment12;
 use windows::{
     Win32::{
         Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND},
@@ -28,7 +30,7 @@ use windows::{
             },
         },
     },
-    core::{PCWSTR, w},
+    core::{Interface, PCWSTR, w},
 };
 
 use super::REVEAL_TIMEOUT;
@@ -139,6 +141,8 @@ impl WebViewBackend for Win32Backend {
                 hwnd: HWND::default(),
                 controller: None,
                 webview: None,
+                environment12: None,
+                resources: Mutex::new(BTreeMap::new()),
                 inbox_tx,
                 outbox_rx,
                 navigation_error: Mutex::new(None),
@@ -183,6 +187,7 @@ impl WebViewBackend for Win32Backend {
             // 首次真实导航完成时执行，pump() 里有 REVEAL_TIMEOUT 兜底。
 
             let environment = create_environment()?;
+            box_state.environment12 = environment.cast::<ICoreWebView2Environment12>().ok();
             let controller = create_controller(hwnd, &environment)?;
             attach_webview(box_state.as_mut(), controller)?;
 
@@ -194,8 +199,12 @@ impl WebViewBackend for Win32Backend {
             // 出站动作经 outbox 回到窗口线程，由 `pump()` 排空投递。
             let sink = {
                 let tx = outbox_tx.clone();
-                IpcSink::new(move |json| {
-                    tx.send(Outbound::Post(json)).map_err(|_| WebViewError::host("webview_not_ready", "post_message", "窗口已销毁"))
+                IpcSink::new(move |payload| {
+                    let outbound = match payload {
+                        IpcPayload::Text(text) => Outbound::Post(text),
+                        IpcPayload::Binary(bytes) => Outbound::PostBinary(bytes),
+                    };
+                    tx.send(outbound).map_err(|_| WebViewError::host("webview_not_ready", "post_message", "窗口已销毁"))
                 })
             };
             let push_close = {
@@ -210,6 +219,9 @@ impl WebViewBackend for Win32Backend {
                         match handler.on_ipc(&message, &sink) {
                             IpcOutcome::ReplyToPage(json) => {
                                 let _ = sink.post(&json);
+                            }
+                            IpcOutcome::ReplyBinaryToPage(bytes) => {
+                                let _ = sink.post_binary(bytes);
                             }
                             IpcOutcome::CloseWindow => {
                                 let _ = push_close();
@@ -320,6 +332,22 @@ impl WebViewBackend for Win32Backend {
 
     fn post_message(&self, json: &str) -> Result<()> {
         self.state.post_message(json)
+    }
+
+    fn post_binary(&self, bytes: &[u8]) -> Result<()> {
+        self.state.post_binary(bytes)
+    }
+
+    fn post_resource(&self, descriptor: &ResourceDescriptor, bytes: &[u8]) -> Result<()> {
+        self.state.post_resource(descriptor, bytes)
+    }
+
+    fn read_resource(&self, id: u64) -> Result<Vec<u8>> {
+        self.state.read_resource(id)
+    }
+
+    fn release_resource(&self, id: u64) -> Result<()> {
+        self.state.release_resource(id)
     }
 
     fn is_alive(&self) -> bool {

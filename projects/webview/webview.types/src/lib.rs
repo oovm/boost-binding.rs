@@ -7,7 +7,7 @@
 
 #![deny(missing_docs)]
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 /// macOS / Linux WebKit 后端的消息处理器名：页面侧为
 /// `window.webkit.messageHandlers.webview`。
@@ -138,10 +138,25 @@ impl OpenOptions {
 pub enum IpcOutcome {
     /// 将文本/JSON 回传给页面。
     ReplyToPage(String),
+    /// 将原始二进制回传给页面。
+    ReplyBinaryToPage(Vec<u8>),
     /// 关闭宿主窗口。
     CloseWindow,
     /// 忽略该消息。
     Ignored,
+}
+
+/// 宿主 ↔ 页面之间传输的载荷：文本消息或原始二进制。
+///
+/// 二进制载荷不经过 Base64 或 JSON 数组，由后端按平台能力经共享缓冲区或受控
+/// 二进制通道投递；平台缺少二进制能力时返回结构化 [`Capability::BinaryMessages`]
+/// 失败，而不是把载荷退回文本编码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcPayload {
+    /// UTF-8 文本消息（少量控制消息允许由适配器内部编码为文本）。
+    Text(String),
+    /// 原始二进制字节。
+    Binary(Vec<u8>),
 }
 
 /// 宿主 → 页面的线程安全投递句柄。
@@ -152,18 +167,23 @@ pub enum IpcOutcome {
 /// 也不会让慢业务停在窗口消息循环里冻结标题栏。
 #[derive(Clone)]
 pub struct IpcSink {
-    deliver: Arc<dyn (Fn(String) -> crate::Result<()>) + Send + Sync>,
+    deliver: Arc<dyn (Fn(IpcPayload) -> crate::Result<()>) + Send + Sync>,
 }
 
 impl IpcSink {
     /// 由后端实现从自己的线程安全投递入口构造。
-    pub fn new(deliver: impl Fn(String) -> crate::Result<()> + Send + Sync + 'static) -> Self {
+    pub fn new(deliver: impl Fn(IpcPayload) -> crate::Result<()> + Send + Sync + 'static) -> Self {
         Self { deliver: Arc::new(deliver) }
     }
 
     /// 向页面投递一条字符串消息；窗口已销毁时返回结构化失败。
     pub fn post(&self, json: &str) -> crate::Result<()> {
-        (self.deliver)(json.to_string())
+        (self.deliver)(IpcPayload::Text(json.to_string()))
+    }
+
+    /// 向页面投递一条原始二进制消息；平台不支持二进制通道时返回结构化失败。
+    pub fn post_binary(&self, bytes: Vec<u8>) -> crate::Result<()> {
+        (self.deliver)(IpcPayload::Binary(bytes))
     }
 }
 
@@ -175,6 +195,154 @@ pub trait IpcHandler: Send {
     /// 磁盘）不会冻结窗口。快回复直接返回 [`IpcOutcome::ReplyToPage`]；迟到回复与
     /// 进度事件经 [`IpcSink`] 投递（句柄可 clone 到其它线程）。
     fn on_ipc(&mut self, message: &str, sink: &IpcSink) -> IpcOutcome;
+
+    /// 处理一条入站二进制消息。
+    ///
+    /// 默认忽略，保持只关心文本消息的处理器无需改动；具备入站二进制通道的后端
+    /// 把字节原样交给本方法。快回复用 [`IpcOutcome::ReplyBinaryToPage`]。
+    fn on_ipc_binary(&mut self, _message: &[u8], _sink: &IpcSink) -> IpcOutcome {
+        IpcOutcome::Ignored
+    }
+}
+
+/// 二进制资源在页面侧的访问权限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceAccess {
+    /// 页面只读（渲染结果、网格、音频与导出文件）。
+    ReadOnly,
+    /// 页面可读写（需要从页面回填的共享缓冲区）。
+    ReadWrite,
+}
+
+impl ResourceAccess {
+    /// 线上传输与诊断使用的稳定名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::ReadWrite => "read-write",
+        }
+    }
+}
+
+/// 宿主投递给页面的二进制资源描述。
+///
+/// 资源绑定会话与代次：页面只能读取当前代次且未释放编号的缓冲区。宿主通过
+/// [`WebViewHost::post_resource`] 投递，用毕调用 [`WebViewHost::release_resource`]；
+/// 页面重载、会话切换或窗口关闭时由 [`WebViewHost::invalidate_resources`] 与后端回收。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceDescriptor {
+    /// 资源编号，由宿主分配，在窗口生命周期内唯一。
+    pub id: u64,
+    /// 资源种类（MIME 类型或应用自定义种类），原样带给页面。
+    pub kind: String,
+    /// 负载字节长度；页面读取前据此校验边界。
+    pub length: u64,
+    /// 页面侧访问权限。
+    pub access: ResourceAccess,
+    /// 会话代次；页面重载或会话切换后递增，旧代次引用不再有效。
+    pub generation: u64,
+}
+
+/// 宿主向页面投递二进制消息时的附加数据 JSON 形状。
+///
+/// WebView2 经 `sharedbufferreceived` 事件的 `additionalData` 原样带给页面：
+/// `{"type":"binary","length":N}`。
+pub fn binary_additional_data(length: u64) -> String {
+    serde_json::json!({ "type": "binary", "length": length }).to_string()
+}
+
+/// 宿主向页面投递共享资源时的附加数据 JSON 形状。
+///
+/// `{"type":"resource","id":..,"kind":..,"length":..,"access":"read-only"|"read-write",
+/// "generation":..}`；页面据此校验资源种类、长度、访问权限与代次。
+pub fn resource_additional_data(descriptor: &ResourceDescriptor) -> String {
+    serde_json::json!({
+        "type": "resource",
+        "id": descriptor.id,
+        "kind": descriptor.kind,
+        "length": descriptor.length,
+        "access": descriptor.access.as_str(),
+        "generation": descriptor.generation,
+    })
+    .to_string()
+}
+
+/// 已投递二进制资源的登记表：校验编号唯一、长度一致与访问代次，并管理会话代次。
+#[derive(Debug, Clone)]
+pub struct ResourceRegistry {
+    generation: u64,
+    live: BTreeMap<u64, ResourceDescriptor>,
+}
+
+impl Default for ResourceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResourceRegistry {
+    /// 新建登记表，初始代次为 1。
+    pub fn new() -> Self {
+        Self { generation: 1, live: BTreeMap::new() }
+    }
+
+    /// 当前会话代次；页面重载或会话切换后递增。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 当前仍有效的资源数量。
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    /// 当前是否没有任何有效资源。
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
+    /// 按编号查看仍有效的资源描述。
+    pub fn get(&self, id: u64) -> Option<&ResourceDescriptor> {
+        self.live.get(&id)
+    }
+
+    /// 登记一份待投递资源。
+    ///
+    /// 编号必须未被占用，`descriptor.length` 必须等于实际负载长度；不一致时
+    /// 返回结构化宿主失败，登记表保持不变。
+    pub fn register(&mut self, descriptor: ResourceDescriptor, payload_len: usize) -> crate::Result<ResourceDescriptor> {
+        if descriptor.length != payload_len as u64 {
+            return Err(WebViewError::host(
+                "resource_length_mismatch",
+                "post_resource",
+                format!("资源 {} 声明长度 {} 与实际负载 {} 不一致", descriptor.id, descriptor.length, payload_len),
+            ));
+        }
+        if self.live.contains_key(&descriptor.id) {
+            return Err(WebViewError::host(
+                "resource_already_live",
+                "post_resource",
+                format!("资源 {} 仍在有效期内，不能重复投递", descriptor.id),
+            ));
+        }
+        self.live.insert(descriptor.id, descriptor.clone());
+        Ok(descriptor)
+    }
+
+    /// 移除并返回一份资源；编号未知或已释放时返回 `resource_not_found`。
+    pub fn release(&mut self, id: u64) -> crate::Result<ResourceDescriptor> {
+        self.live.remove(&id).ok_or_else(|| {
+            WebViewError::host("resource_not_found", "release_resource", format!("资源 {id} 不存在或已释放"))
+        })
+    }
+
+    /// 递增会话代次并清空登记表，按编号升序返回被回收的资源编号。
+    pub fn invalidate(&mut self) -> Vec<u64> {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let ids: Vec<u64> = self.live.keys().copied().collect();
+        self.live.clear();
+        ids
+    }
 }
 
 /// WebView 能力面；用于结构化表达「某平台缺少某项能力」。
@@ -186,6 +354,10 @@ pub enum Capability {
     ContentLoad,
     /// 宿主 ↔ 页面消息通道。
     MessageChannel,
+    /// 宿主 ↔ 页面二进制消息通道（不经过文本编码）。
+    BinaryMessages,
+    /// 共享二进制资源引用（按描述读取、可显式释放）。
+    SharedBuffer,
     /// 外部驱动的非阻塞事件泵。
     EventPump,
     /// 关闭窗口。
@@ -442,6 +614,35 @@ pub trait WebViewBackend: Sized {
     /// 向页面投递一条字符串消息。
     fn post_message(&self, json: &str) -> Result<()>;
 
+    /// 向页面投递一条二进制消息。
+    ///
+    /// 默认实现返回结构化 [`Capability::BinaryMessages`] 失败，未接线平台不得
+    /// 把二进制载荷改走文本编码伪造成功。
+    fn post_binary(&self, _bytes: &[u8]) -> Result<()> {
+        Err(WebViewError::unsupported(Capability::BinaryMessages, Self::PLATFORM))
+    }
+
+    /// 投递一份共享二进制资源；资源保持有效直到 [`Self::release_resource`] 或窗口关闭。
+    ///
+    /// 默认实现返回结构化 [`Capability::SharedBuffer`] 失败。
+    fn post_resource(&self, _descriptor: &ResourceDescriptor, _bytes: &[u8]) -> Result<()> {
+        Err(WebViewError::unsupported(Capability::SharedBuffer, Self::PLATFORM))
+    }
+
+    /// 读回一份共享资源的当前内容（页面以可写权限回填后由宿主取走）。
+    ///
+    /// 默认实现返回结构化 [`Capability::SharedBuffer`] 失败。
+    fn read_resource(&self, _id: u64) -> Result<Vec<u8>> {
+        Err(WebViewError::unsupported(Capability::SharedBuffer, Self::PLATFORM))
+    }
+
+    /// 释放一份共享资源；编号未知时返回结构化宿主失败。
+    ///
+    /// 默认实现返回结构化 [`Capability::SharedBuffer`] 失败。
+    fn release_resource(&self, _id: u64) -> Result<()> {
+        Err(WebViewError::unsupported(Capability::SharedBuffer, Self::PLATFORM))
+    }
+
     /// 窗口是否仍处于打开状态。
     fn is_alive(&self) -> bool;
 
@@ -495,12 +696,13 @@ pub trait WebViewBackend: Sized {
 pub struct WebViewHost<B: WebViewBackend> {
     backend: B,
     next_automation_id: AutomationId,
+    resources: ResourceRegistry,
 }
 
 impl<B: WebViewBackend> WebViewHost<B> {
     /// 创建并显示 WebView 窗口。
     pub fn open(options: OpenOptions, handler: Box<dyn IpcHandler>) -> Result<Self> {
-        Ok(Self { backend: B::open(options, handler)?, next_automation_id: 1 })
+        Ok(Self { backend: B::open(options, handler)?, next_automation_id: 1, resources: ResourceRegistry::new() })
     }
 
     /// 处理挂起的平台消息；窗口已关闭时返回 `false`。
@@ -516,6 +718,79 @@ impl<B: WebViewBackend> WebViewHost<B> {
     /// 向页面投递一条字符串消息。
     pub fn post_message(&self, json: &str) -> Result<()> {
         self.backend.post_message(json)
+    }
+
+    /// 向页面投递一条二进制消息；平台不支持时返回结构化 [`Capability::BinaryMessages`]。
+    pub fn post_binary(&self, bytes: &[u8]) -> Result<()> {
+        self.backend.post_binary(bytes)
+    }
+
+    /// 投递一份共享二进制资源，返回带当前会话代次的描述。
+    ///
+    /// 编号重复或长度不一致在登记阶段被拒绝；后端投递失败时登记自动回滚，
+    /// 同一编号可以立即重试。
+    pub fn post_resource(&mut self, id: u64, kind: &str, access: ResourceAccess, bytes: &[u8]) -> Result<ResourceDescriptor> {
+        self.ensure_alive("post_resource")?;
+        let descriptor = ResourceDescriptor {
+            id,
+            kind: kind.to_owned(),
+            length: bytes.len() as u64,
+            access,
+            generation: self.resources.generation(),
+        };
+        let descriptor = self.resources.register(descriptor, bytes.len())?;
+        if let Err(error) = self.backend.post_resource(&descriptor, bytes) {
+            let _ = self.resources.release(id);
+            return Err(error);
+        }
+        Ok(descriptor)
+    }
+
+    /// 读回一份共享资源的当前内容；编号未知时返回 `resource_not_found`。
+    ///
+    /// 长度与描述不一致时拒绝交回，避免页面越界或截断后宿主拿到半份数据。
+    pub fn read_resource(&self, id: u64) -> Result<Vec<u8>> {
+        let Some(descriptor) = self.resources.get(id) else {
+            return Err(WebViewError::host("resource_not_found", "read_resource", format!("资源 {id} 不存在或已释放")));
+        };
+        let bytes = self.backend.read_resource(id)?;
+        if bytes.len() as u64 != descriptor.length {
+            return Err(WebViewError::host(
+                "resource_length_mismatch",
+                "read_resource",
+                format!("资源 {id} 声明长度 {} 与实际内容 {} 不一致", descriptor.length, bytes.len()),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// 释放一份共享资源；编号未知时返回 `resource_not_found`。
+    pub fn release_resource(&mut self, id: u64) -> Result<()> {
+        if self.resources.get(id).is_none() {
+            return Err(WebViewError::host("resource_not_found", "release_resource", format!("资源 {id} 不存在或已释放")));
+        }
+        self.backend.release_resource(id)?;
+        self.resources.release(id)?;
+        Ok(())
+    }
+
+    /// 页面重载或会话切换：递增代次并释放全部旧资源，按编号升序返回被回收的编号。
+    pub fn invalidate_resources(&mut self) -> Vec<u64> {
+        let ids = self.resources.invalidate();
+        for id in &ids {
+            let _ = self.backend.release_resource(*id);
+        }
+        ids
+    }
+
+    /// 按编号查看仍有效的资源描述。
+    pub fn resource(&self, id: u64) -> Option<&ResourceDescriptor> {
+        self.resources.get(id)
+    }
+
+    /// 当前会话代次。
+    pub fn resource_generation(&self) -> u64 {
+        self.resources.generation()
     }
 
     /// 窗口是否仍处于打开状态。

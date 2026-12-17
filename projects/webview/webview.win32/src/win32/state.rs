@@ -2,6 +2,7 @@
 //! 延迟显窗、几何诊断、导航失败记录与自动化（脚本 / 截图）结果回收。
 
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{
         Mutex,
@@ -11,11 +12,15 @@ use std::{
     time::Instant,
 };
 
-use webview_types::{AutomationError, AutomationId, CaptureOutcome, OpenOptions, Result, ScriptOutcome, WebViewError, automation_codes};
+use webview_types::{
+    AutomationError, AutomationId, CaptureOutcome, OpenOptions, ResourceAccess, ResourceDescriptor, Result, ScriptOutcome, WebViewError,
+    automation_codes, binary_additional_data, resource_additional_data,
+};
 use webview2_com::{
     CapturePreviewCompletedHandler, ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+        COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT, COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID, COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
         COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
@@ -25,7 +30,8 @@ use webview2_com::{
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
         COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR, COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
         COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
-        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED, ICoreWebView2, ICoreWebView2Controller,
+        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment12,
+        ICoreWebView2SharedBuffer, ICoreWebView2_17,
     },
 };
 use windows::{
@@ -37,7 +43,7 @@ use windows::{
             WindowsAndMessaging::{DestroyWindow, GetClientRect, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow},
         },
     },
-    core::PCWSTR,
+    core::{Interface, PCWSTR},
 };
 
 use super::util::{encode_wide, host_failure};
@@ -47,8 +53,16 @@ use crate::dpi;
 pub(crate) enum Outbound {
     /// 向页面投递一条消息。
     Post(String),
+    /// 向页面投递一条二进制消息（经共享缓冲区）。
+    PostBinary(Vec<u8>),
     /// 关闭窗口。
     Close,
+}
+
+/// 一份宿主已投递且仍有效的共享缓冲区。
+pub(crate) struct HeldResource {
+    buffer: ICoreWebView2SharedBuffer,
+    length: u64,
 }
 
 pub(crate) struct DesktopState {
@@ -56,6 +70,10 @@ pub(crate) struct DesktopState {
     pub(crate) hwnd: HWND,
     pub(crate) controller: Option<ICoreWebView2Controller>,
     pub(crate) webview: Option<ICoreWebView2>,
+    /// WebView2 环境（共享缓冲区由 `ICoreWebView2Environment12` 创建；旧运行时为 `None`）。
+    pub(crate) environment12: Option<ICoreWebView2Environment12>,
+    /// 已投递的共享缓冲区资源，按编号索引；释放或窗口销毁时关闭宿主句柄。
+    pub(crate) resources: Mutex<BTreeMap<u64, HeldResource>>,
     /// 入站 IPC：`WebMessageReceived` 直接送进 IPC worker 线程，不在窗口消息循环执行处理者。
     pub(crate) inbox_tx: mpsc::Sender<String>,
     /// 出站动作：IPC worker 与 `IpcSink` 投递到这里，`pump()` 排空。
@@ -118,6 +136,9 @@ impl DesktopState {
             match self.outbox_rx.try_recv() {
                 Ok(Outbound::Post(json)) => {
                     let _ = self.post_message(&json);
+                }
+                Ok(Outbound::PostBinary(bytes)) => {
+                    let _ = self.post_binary(&bytes);
                 }
                 Ok(Outbound::Close) => {
                     unsafe {
@@ -208,6 +229,142 @@ impl DesktopState {
             webview.PostWebMessageAsString(PCWSTR(wide.as_ptr())).map_err(|e| host_failure("post_message_failed", "post_message", &e))?;
         }
         Ok(())
+    }
+
+    /// 取共享缓冲区所需的 WebView2 接口；旧运行时缺少 `ICoreWebView2_17` 或
+    /// `ICoreWebView2Environment12` 时返回结构化宿主失败，不退化成文本编码。
+    fn shared_buffer_api(&self, stage: &'static str) -> Result<(ICoreWebView2_17, &ICoreWebView2Environment12)> {
+        let Some(webview) = self.webview.as_ref() else {
+            return Err(WebViewError::host("webview_not_ready", stage, "webview 尚未就绪"));
+        };
+        let webview17: ICoreWebView2_17 = webview.cast().map_err(|error| {
+            WebViewError::host(
+                "webview2_shared_buffer_unavailable",
+                stage,
+                format!("当前 WebView2 Runtime 不支持共享缓冲区: {error}"),
+            )
+        })?;
+        let Some(environment12) = self.environment12.as_ref() else {
+            return Err(WebViewError::host(
+                "webview2_shared_buffer_unavailable",
+                stage,
+                "当前 WebView2 Runtime 不支持共享缓冲区",
+            ));
+        };
+        Ok((webview17, environment12))
+    }
+
+    /// 把字节写入新建的共享缓冲区并投递给页面；`id` 为 `Some` 时登记到资源表等释放，
+    /// 为 `None` 时是一次性二进制消息，宿主发完即关闭自己的句柄。
+    fn send_shared_buffer(&self, bytes: &[u8], access: ResourceAccess, additional: &str, id: Option<u64>, stage: &'static str) -> Result<()> {
+        let (webview17, environment12) = self.shared_buffer_api(stage)?;
+        let buffer = unsafe { environment12.CreateSharedBuffer(bytes.len() as u64) }
+            .map_err(|error| host_failure("shared_buffer_create_failed", stage, &error))?;
+        let mut pointer = std::ptr::null_mut();
+        if let Err(error) = unsafe { buffer.Buffer(&mut pointer) } {
+            let _ = unsafe { buffer.Close() };
+            return Err(host_failure("shared_buffer_map_failed", stage, &error));
+        }
+        if !bytes.is_empty() {
+            if pointer.is_null() {
+                let _ = unsafe { buffer.Close() };
+                return Err(WebViewError::host("shared_buffer_map_failed", stage, "共享缓冲区指针为空"));
+            }
+            // SAFETY: `CreateSharedBuffer` 分配了至少 `bytes.len()` 字节，宿主在释放前独占写入。
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
+        }
+        let wide = encode_wide(additional);
+        let mode = match access {
+            ResourceAccess::ReadOnly => COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+            ResourceAccess::ReadWrite => COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
+        };
+        if let Err(error) = unsafe { webview17.PostSharedBufferToScript(&buffer, mode, PCWSTR(wide.as_ptr())) } {
+            let _ = unsafe { buffer.Close() };
+            return Err(host_failure("shared_buffer_post_failed", stage, &error));
+        }
+        match id {
+            Some(id) => {
+                let mut resources = self.resources.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                resources.insert(id, HeldResource { buffer, length: bytes.len() as u64 });
+            }
+            None => {
+                // 一次消息的宿主引用到此结束；运行时与脚本的引用继续有效直到脚本释放。
+                let _ = unsafe { buffer.Close() };
+            }
+        }
+        Ok(())
+    }
+
+    /// 向页面投递一条二进制消息；页面监听 `sharedbufferreceived` 并按附加数据读取。
+    pub(crate) fn post_binary(&self, bytes: &[u8]) -> Result<()> {
+        let additional = binary_additional_data(bytes.len() as u64);
+        self.send_shared_buffer(bytes, ResourceAccess::ReadOnly, &additional, None, "post_binary")
+    }
+
+    /// 投递一份共享二进制资源，按编号登记以便读回与显式释放。
+    pub(crate) fn post_resource(&self, descriptor: &ResourceDescriptor, bytes: &[u8]) -> Result<()> {
+        if descriptor.length != bytes.len() as u64 {
+            return Err(WebViewError::host(
+                "resource_length_mismatch",
+                "post_resource",
+                format!("资源 {} 声明长度 {} 与实际负载 {} 不一致", descriptor.id, descriptor.length, bytes.len()),
+            ));
+        }
+        {
+            let resources = self.resources.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if resources.contains_key(&descriptor.id) {
+                return Err(WebViewError::host(
+                    "resource_already_live",
+                    "post_resource",
+                    format!("资源 {} 仍在有效期内，不能重复投递", descriptor.id),
+                ));
+            }
+        }
+        let additional = resource_additional_data(descriptor);
+        self.send_shared_buffer(bytes, descriptor.access, &additional, Some(descriptor.id), "post_resource")
+    }
+
+    /// 读回一份共享资源的当前内容；页面以可写权限回填后由宿主取走。
+    pub(crate) fn read_resource(&self, id: u64) -> Result<Vec<u8>> {
+        let resources = self.resources.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(held) = resources.get(&id) else {
+            return Err(WebViewError::host("resource_not_found", "read_resource", format!("资源 {id} 不存在或已释放")));
+        };
+        let length = usize::try_from(held.length)
+            .map_err(|_| WebViewError::host("resource_length_overflow", "read_resource", "资源长度超出本机地址空间"))?;
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let mut pointer = std::ptr::null_mut();
+        unsafe { held.buffer.Buffer(&mut pointer) }.map_err(|error| host_failure("shared_buffer_map_failed", "read_resource", &error))?;
+        if pointer.is_null() {
+            return Err(WebViewError::host("shared_buffer_map_failed", "read_resource", "共享缓冲区指针为空"));
+        }
+        // SAFETY: 缓冲区长度由宿主在投递时确定，读取范围不会超出映射。
+        Ok(unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec())
+    }
+
+    /// 释放一份共享资源：移除登记并关闭宿主句柄，脚本侧最后引用释放后内存回收。
+    pub(crate) fn release_resource(&self, id: u64) -> Result<()> {
+        let held = {
+            let mut resources = self.resources.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            resources.remove(&id)
+        };
+        let Some(held) = held else {
+            return Err(WebViewError::host("resource_not_found", "release_resource", format!("资源 {id} 不存在或已释放")));
+        };
+        unsafe { held.buffer.Close() }.map_err(|error| host_failure("shared_buffer_release_failed", "release_resource", &error))
+    }
+
+    /// 窗口销毁时回收全部共享缓冲区；页面侧引用随 webview 关闭一起失效。
+    pub(crate) fn release_all_resources(&self) {
+        let held: Vec<HeldResource> = {
+            let mut resources = self.resources.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *resources).into_values().collect()
+        };
+        for item in held {
+            let _ = unsafe { item.buffer.Close() };
+        }
     }
 
     /// 发起页面脚本执行；结果在 `pump()` 驱动下经 [`Self::take_script_result`] 回收。
