@@ -1,0 +1,13 @@
+[package]
+name = "binding-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "readme.md"
+description = "Node-API 最小 C ABI 绑定层：不依赖 napi-rs 的模块注册、值与类转换"
+publish = false
+
+[dependencies]
+binding-node-macro = { workspace = true }
